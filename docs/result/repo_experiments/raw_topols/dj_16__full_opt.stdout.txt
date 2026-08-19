@@ -1,7 +1,0 @@
-Executing dj_16 benchmark.
-Embedding progress:
-x_length: 9.0 y_length: 9.0 z_length: 11
-Space-time volume: 891.0
-Time: 11
-Space: 81.0
-Compilation time: 54.57552528381348
