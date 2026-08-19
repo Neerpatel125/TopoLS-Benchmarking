@@ -13,7 +13,7 @@ dependencies = [
     "mqt-bench>=2.0.1",
     "numpy>=2.0,<2.5",
     "pandas>=2.3,<3.0",
-    "pyvista==0.48.1",
+    "pyvista==0.48.4",
     "pyzx==0.10.3",
     "qiskit>=2.5.2",
     "sinter==1.15.0",
