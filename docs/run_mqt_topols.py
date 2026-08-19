@@ -1,13 +1,34 @@
 #!/usr/bin/env python3
-"""Generate MQT Bench circuits, run two TopoLS direction-optimization modes,
-and save all metrics to one JSON file.
+"""Generate MQT Bench circuits, synthesize them to Clifford+T with
+Ross-Selinger, and benchmark TopoLS Part-Opt vs Full-Opt.
 
-Place this file in TopoLS/docs/ and run it from the TopoLS repository with:
+Place this file in TopoLS/docs/ (you may rename it to run_mqt_topols.py) and
+run it from the TopoLS repository root with:
+
     uv run python docs/run_mqt_topols.py
+
+Useful options:
+
+    # Change Ross-Selinger approximation precision.
+    uv run python docs/run_mqt_topols.py --epsilon 1e-3
+
+    # Generate QASM/statistics only; do not run TopoLS.
+    uv run python docs/run_mqt_topols.py --generate-only
+
+    # Change the automatic TopoLS gate-count cutoff.
+    uv run python docs/run_mqt_topols.py --max-gates 1500
+
+    # Run even circuits above the cutoff.
+    uv run python docs/run_mqt_topols.py --force-oversized
+
+The script generates *all* benchmark QASM files first, prints a summary table,
+and only then starts TopoLS. Circuits exceeding --max-gates are skipped unless
+--force-oversized is supplied.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shutil
@@ -18,8 +39,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from mqt.bench import BenchmarkLevel, get_benchmark
-from mqt.bench.targets import get_target_for_gateset
-from qiskit import qasm2
+import pyzx as zx
+from qiskit import qasm2, transpile
+from qiskit.transpiler.passes.synthesis.plugin import unitary_synthesis_plugin_names
 
 
 DOCS_DIR = Path(__file__).resolve().parent
@@ -28,9 +50,8 @@ RESULT_DIR = DOCS_DIR / "result" / "mqt_experiments"
 RAW_DIR = RESULT_DIR / "raw_topols"
 JSON_PATH = RESULT_DIR / "mqt_topols_results.json"
 
-# Keeping all of these at nominal size 6 makes the first comparison relatively
-# small and gives a consistent starting architecture. Adjust after the pipeline
-# is working.
+# Start small. MQT Bench's circuit_size parameter is benchmark-specific and is
+# not guaranteed to mean exactly the same thing for every benchmark.
 CASES = [
     {"name": "qft", "size": 6, "logical_per_row": 2, "b0": 1},
     {"name": "qpeexact", "size": 6, "logical_per_row": 2, "b0": 0},
@@ -38,14 +59,16 @@ CASES = [
     {"name": "draper_qft_adder", "size": 6, "logical_per_row": 2, "b0": 0},
 ]
 
-# TopoLS does not name these "fast" and "slow". This is the cleanest public
-# driver ablation: direction optimization off vs. on.
+# TopoLS paper/repository mapping:
+#   Part-Opt: topology-aware partitioning, placement/direction optimization off.
+#   Full-Opt: all TopoLS optimizations, including placement/direction optimization.
+# The repository's exp.py uses the same shared settings and toggles -dir 0/1.
 METHODS = [
-    {"name": "direction_off", "label": "Direction opt OFF", "dir_opt": 0},
-    {"name": "direction_on", "label": "Direction opt ON", "dir_opt": 1},
+    {"name": "part_opt", "label": "Part-Opt", "dir_opt": 0},
+    {"name": "full_opt", "label": "Full-Opt", "dir_opt": 1},
 ]
 
-# Shared TopoLS settings, matching the scale of the repository's experiments.
+# Shared TopoLS settings matching the repository's experiment driver.
 BLOCK_SIZE_MAX = 20
 ZX_OPT = 1
 NUM_SEEDS = 2
@@ -54,10 +77,16 @@ MCTS_ITERATIONS = 1000
 SPREAD = 0
 SEED_INIT = 0
 
-# Do not silently rewrite unexpected gates because doing so can change T-count
-# accounting. MQT Bench's Clifford+T target should normally reduce to a small
-# generator set. If this assertion fails, inspect the printed gate counts first.
-TOPOLS_COMPATIBLE_GATES = {"h", "s", "t", "cx", "barrier"}
+# Ross-Selinger synthesizes arbitrary single-qubit unitaries into H/S/T/X.
+# CX is retained for two-qubit operations. We permit inverse Clifford/T gates
+# too because later Qiskit optimization may express equivalent circuits with
+# them.
+CLIFFORD_T_BASIS = ["x", "z", "h", "s", "sdg", "t", "tdg", "cx"]
+TOPOLS_COMPATIBLE_GATES = set(CLIFFORD_T_BASIS) | {"barrier"}
+
+DEFAULT_EPSILON = 1e-3
+DEFAULT_MAX_GATES = 2000
+QISKIT_SEED = 10
 
 
 METRIC_PATTERNS = {
@@ -74,50 +103,142 @@ DIM_PATTERN = re.compile(
 )
 
 
-def ensure_dirs() -> None:
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate MQT Bench Clifford+T circuits and compare TopoLS "
+            "Part-Opt against Full-Opt."
+        )
+    )
+    parser.add_argument(
+        "--epsilon",
+        type=float,
+        default=DEFAULT_EPSILON,
+        help=(
+            "Ross-Selinger approximation error for single-qubit synthesis "
+            f"(default: {DEFAULT_EPSILON:g})."
+        ),
+    )
+    parser.add_argument(
+        "--max-gates",
+        type=int,
+        default=DEFAULT_MAX_GATES,
+        help=(
+            "Skip TopoLS for circuits with more than this many non-barrier "
+            f"gates (default: {DEFAULT_MAX_GATES}). QASM is still generated."
+        ),
+    )
+    parser.add_argument(
+        "--force-oversized",
+        action="store_true",
+        help="Run TopoLS even when a circuit exceeds --max-gates.",
+    )
+    parser.add_argument(
+        "--generate-only",
+        action="store_true",
+        help="Generate all QASM files and print statistics, but do not run TopoLS.",
+    )
+    parser.add_argument(
+        "--results-file",
+        type=Path,
+        default=JSON_PATH,
+        help=f"JSON output path (default: {JSON_PATH}).",
+    )
+
+    args = parser.parse_args()
+
+    if not (0.0 < args.epsilon < 1.0):
+        parser.error("--epsilon must satisfy 0 < epsilon < 1")
+    if args.max_gates <= 0:
+        parser.error("--max-gates must be positive")
+
+    return args
+
+
+def ensure_dirs(results_file: Path) -> None:
     BENCHMARK_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
+    results_file.parent.mkdir(parents=True, exist_ok=True)
 
 
-def generate_mqt_qasm(case: dict) -> dict:
+def check_gridsynth_available() -> None:
+    names = set(unitary_synthesis_plugin_names())
+    if "gridsynth" not in names:
+        raise RuntimeError(
+            "Qiskit's Ross-Selinger unitary-synthesis plugin ('gridsynth') "
+            "is not available in this environment.\n"
+            f"Installed unitary synthesis plugins: {sorted(names)}\n"
+            "Check the installed Qiskit version/dependencies before running "
+            "the benchmark."
+        )
+
+
+def generate_mqt_qasm(case: dict, epsilon: float) -> dict:
     name = case["name"]
     size = case["size"]
 
     print(f"\n=== Generating {name}, size={size} ===")
 
+    # MQT Bench supplies the algorithm-level benchmark. We intentionally do
+    # not use MQT Bench's NATIVEGATES Clifford+T path because that path caused
+    # the BasisTranslator/U-gate compatibility failure in this environment.
     alg = get_benchmark(
         benchmark=name,
         level=BenchmarkLevel.ALG,
         circuit_size=size,
     )
 
-    target = get_target_for_gateset("clifford+t", alg.num_qubits)
-    qc = get_benchmark(
-        benchmark=alg,
-        level=BenchmarkLevel.NATIVEGATES,
-        target=target,
-        opt_level=2,
-    )
+    # TopoLS compiles the unitary program, not benchmark readout measurements.
+    qc = alg.remove_final_measurements(inplace=False)
 
-    qc = qc.remove_final_measurements(inplace=False)
+    # Use Qiskit's Ross-Selinger unitary synthesis plugin. Qiskit invokes this
+    # plugin when unitary_synthesis_method="gridsynth" and passes epsilon via
+    # unitary_synthesis_plugin_config.
+    qc = transpile(
+        qc,
+        basis_gates=CLIFFORD_T_BASIS,
+        optimization_level=2,
+        seed_transpiler=QISKIT_SEED,
+        unitary_synthesis_method="gridsynth",
+        unitary_synthesis_plugin_config={"epsilon": epsilon},
+    )
 
     gate_counts = {str(k): int(v) for k, v in qc.count_ops().items()}
     unexpected = sorted(set(gate_counts) - TOPOLS_COMPATIBLE_GATES)
     if unexpected:
         raise RuntimeError(
-            f"{name}: Clifford+T output contains gates not in the conservative "
+            f"{name}: Clifford+T output contains gates outside the conservative "
             f"TopoLS compatibility set: {unexpected}.\n"
             f"Gate counts: {gate_counts}\n"
-            "Do not silently decompose them yet; inspect the generated basis so "
-            "the T-count/resource accounting remains intentional."
+            "Stopping instead of silently changing the resource accounting."
         )
+
+    # Barriers are compiler directives rather than logical gates, so the gate
+    # cutoff excludes them. We still record the full operation count as well.
+    operation_count = int(sum(gate_counts.values()))
+    gate_count = int(
+        sum(count for gate, count in gate_counts.items() if gate != "barrier")
+    )
+    t_count = int(gate_counts.get("t", 0) + gate_counts.get("tdg", 0))
 
     stem = f"mqt_{name}_{size}"
     qasm_path = BENCHMARK_DIR / f"{stem}.qasm"
     qasm_path.write_text(qasm2.dumps(qc), encoding="utf-8")
 
+    # Validate the exact serialized file through the same PyZX loader used by
+    # TopoLS's prog.py before starting a potentially long compilation.
+    try:
+        zx.Circuit.load(str(qasm_path))
+    except Exception as exc:
+        raise RuntimeError(
+            f"{name}: generated QASM was not accepted by PyZX/TopoLS: {qasm_path}"
+        ) from exc
+
     print(f"Saved {qasm_path}")
-    print(f"Qubits: {qc.num_qubits}; depth: {qc.depth()}; gates: {gate_counts}")
+    print(
+        f"Qubits: {qc.num_qubits}; depth: {qc.depth()}; "
+        f"gates: {gate_count}; T/Tdg: {t_count}; gate counts: {gate_counts}"
+    )
 
     return {
         "stem": stem,
@@ -126,10 +247,55 @@ def generate_mqt_qasm(case: dict) -> dict:
         "requested_size": size,
         "num_qubits": int(qc.num_qubits),
         "depth": int(qc.depth()),
+        "gate_count": gate_count,
+        "operation_count": operation_count,
         "gate_counts": gate_counts,
-        "t_count": int(gate_counts.get("t", 0)),
+        "t_count": t_count,
         "qasm_path": str(qasm_path.relative_to(DOCS_DIR)),
+        "synthesis": {
+            "method": "Ross-Selinger / gridsynth",
+            "epsilon": epsilon,
+            "qiskit_seed_transpiler": QISKIT_SEED,
+            "basis_gates": CLIFFORD_T_BASIS,
+        },
     }
+
+
+def print_generation_summary(generated_circuits: list[dict], max_gates: int) -> None:
+    print("\n" + "=" * 88)
+    print("GENERATED CIRCUIT SUMMARY")
+    print("=" * 88)
+
+    headers = ("Benchmark", "Qubits", "Gates", "Depth", "T/Tdg", "TopoLS")
+    rows: list[tuple[str, str, str, str, str, str]] = []
+
+    for circuit in generated_circuits:
+        status = "RUN" if circuit["gate_count"] <= max_gates else f"SKIP > {max_gates}"
+        rows.append(
+            (
+                circuit["display_name"],
+                str(circuit["num_qubits"]),
+                str(circuit["gate_count"]),
+                str(circuit["depth"]),
+                str(circuit["t_count"]),
+                status,
+            )
+        )
+
+    widths = [
+        max(len(headers[i]), *(len(row[i]) for row in rows))
+        for i in range(len(headers))
+    ]
+
+    def fmt(row: tuple[str, ...]) -> str:
+        return "  ".join(value.ljust(widths[i]) for i, value in enumerate(row))
+
+    print(fmt(headers))
+    print(fmt(tuple("-" * width for width in widths)))
+    for row in rows:
+        print(fmt(row))
+
+    print("=" * 88)
 
 
 def parse_topols_stdout(stdout: str) -> dict:
@@ -138,7 +304,9 @@ def parse_topols_stdout(stdout: str) -> dict:
     for key, pattern in METRIC_PATTERNS.items():
         match = pattern.search(stdout)
         if not match:
-            raise RuntimeError(f"Could not parse TopoLS metric '{key}' from output.\n{stdout}")
+            raise RuntimeError(
+                f"Could not parse TopoLS metric '{key}' from output.\n{stdout}"
+            )
         metrics[key] = float(match.group(1))
 
     dim_match = DIM_PATTERN.search(stdout)
@@ -190,10 +358,14 @@ def run_topols(case: dict, generated: dict, method: dict) -> dict:
             f"with exit code {completed.returncode}."
         )
 
-    # Preserve stdout/stderr for later debugging/reproducibility.
+    # Preserve stdout/stderr for debugging and reproducibility.
     log_base = RAW_DIR / f"{stem}__{method['name']}"
-    log_base.with_suffix(".stdout.txt").write_text(completed.stdout, encoding="utf-8")
-    log_base.with_suffix(".stderr.txt").write_text(completed.stderr, encoding="utf-8")
+    log_base.with_suffix(".stdout.txt").write_text(
+        completed.stdout, encoding="utf-8"
+    )
+    log_base.with_suffix(".stderr.txt").write_text(
+        completed.stderr, encoding="utf-8"
+    )
 
     metrics = parse_topols_stdout(completed.stdout)
     metrics["wall_time_s"] = wall_time_s
@@ -224,16 +396,30 @@ def run_topols(case: dict, generated: dict, method: dict) -> dict:
     }
 
 
+def write_payload(results_file: Path, payload: dict) -> None:
+    results_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def main() -> None:
-    ensure_dirs()
+    args = parse_args()
+    results_file = args.results_file.resolve()
+    ensure_dirs(results_file)
+    check_gridsynth_available()
 
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
-            "MQT Bench -> Clifford+T -> TopoLS comparison of direction "
-            "optimization OFF vs ON."
+            "MQT Bench algorithm circuits -> Qiskit Ross-Selinger Clifford+T "
+            "synthesis -> TopoLS Part-Opt vs Full-Opt."
         ),
+        "generation_config": {
+            "synthesis_method": "Ross-Selinger / gridsynth",
+            "epsilon": args.epsilon,
+            "max_gates": args.max_gates,
+            "force_oversized": bool(args.force_oversized),
+            "generate_only": bool(args.generate_only),
+        },
         "shared_topols_config": {
             "block_size_max": BLOCK_SIZE_MAX,
             "zx_opt": ZX_OPT,
@@ -243,11 +429,58 @@ def main() -> None:
             "spread": SPREAD,
             "seed_init": SEED_INIT,
         },
+        # Every generated circuit is recorded here, including circuits that are
+        # later skipped due to the gate-count cutoff.
+        "generated_circuits": [],
+        # Only circuits actually sent to TopoLS are placed here. This preserves
+        # compatibility with plot_topols_results.py, which expects completed runs.
         "benchmarks": [],
+        "skipped": [],
     }
 
+    # ------------------------------------------------------------------
+    # Phase 1: Generate ALL QASM files before starting TopoLS.
+    # ------------------------------------------------------------------
+    generated_by_case: list[tuple[dict, dict]] = []
     for case in CASES:
-        generated = generate_mqt_qasm(case)
+        generated = generate_mqt_qasm(case, args.epsilon)
+        generated_by_case.append((case, generated))
+        payload["generated_circuits"].append(generated)
+
+    print_generation_summary(
+        [generated for _, generated in generated_by_case],
+        args.max_gates,
+    )
+
+    # Save the generation-stage data immediately.
+    write_payload(results_file, payload)
+    print(f"\nSaved generation metadata to: {results_file}")
+
+    if args.generate_only:
+        print("\n--generate-only specified; no TopoLS compilations were started.")
+        return
+
+    # ------------------------------------------------------------------
+    # Phase 2: Run only circuits that pass the size guard (unless forced).
+    # ------------------------------------------------------------------
+    for case, generated in generated_by_case:
+        oversized = generated["gate_count"] > args.max_gates
+        if oversized and not args.force_oversized:
+            reason = (
+                f"gate_count={generated['gate_count']} exceeds "
+                f"max_gates={args.max_gates}"
+            )
+            print(f"\nSkipping {generated['display_name']}: {reason}")
+            payload["skipped"].append(
+                {
+                    "display_name": generated["display_name"],
+                    "stem": generated["stem"],
+                    "reason": reason,
+                }
+            )
+            write_payload(results_file, payload)
+            continue
+
         entry = {
             **generated,
             "logical_per_row": case["logical_per_row"],
@@ -258,13 +491,30 @@ def main() -> None:
         for method in METHODS:
             entry["runs"].append(run_topols(case, generated, method))
 
-        payload["benchmarks"].append(entry)
+            # Save after every individual method, so a later failure does not
+            # discard an already-completed Part-Opt or Full-Opt result.
+            existing_index = next(
+                (
+                    i
+                    for i, benchmark in enumerate(payload["benchmarks"])
+                    if benchmark["stem"] == entry["stem"]
+                ),
+                None,
+            )
+            if existing_index is None:
+                payload["benchmarks"].append(entry)
+            else:
+                payload["benchmarks"][existing_index] = entry
+            write_payload(results_file, payload)
 
-        # Save after every benchmark so completed work survives a later failure.
-        JSON_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-    print(f"\nSaved JSON results to: {JSON_PATH}")
-    print("Now run: uv run python docs/plot_topols_results.py")
+    print(f"\nSaved JSON results to: {results_file}")
+    if payload["benchmarks"]:
+        print("Now run: uv run python docs/plot_topols_results.py")
+    else:
+        print(
+            "No circuits were compiled by TopoLS. Inspect the generation summary "
+            "and either change --epsilon/--max-gates or use --force-oversized."
+        )
 
 
 if __name__ == "__main__":
