@@ -1,7 +1,0 @@
-Executing wstate_16 benchmark.
-Embedding progress:
-x_length: 9.0 y_length: 9.0 z_length: 148
-Space-time volume: 11988.0
-Time: 148
-Space: 81.0
-Compilation time: 274.96757984161377
