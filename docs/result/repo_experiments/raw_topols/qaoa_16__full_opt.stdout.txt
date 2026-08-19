@@ -1,0 +1,7 @@
+Executing qaoa_16 benchmark.
+Embedding progress:
+x_length: 9.0 y_length: 9.0 z_length: 60
+Space-time volume: 4860.0
+Time: 60
+Space: 81.0
+Compilation time: 426.61725902557373

@@ -1,0 +1,7 @@
+Executing vqe_16 benchmark.
+Embedding progress:
+x_length: 9.0 y_length: 9.0 z_length: 56
+Space-time volume: 4536.0
+Time: 56
+Space: 81.0
+Compilation time: 192.94416904449463
