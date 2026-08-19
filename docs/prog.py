@@ -55,6 +55,11 @@ print(f"Executing {file_name} benchmark.")
 # 1. Load quantum circuit and construct ZX-Graph
 # ============================================================
 
+# Fair benchmark wall-clock timer: starts immediately before input parsing and
+# stops once the compiled geometry and resource metrics exist in memory. Result
+# serialization (pickle/CSV) is deliberately excluded.
+benchmark_wall_start = time.perf_counter()
+
 # Load a quantum circuit from a QASM benchmark file
 circuit = zx.Circuit.load(f"benchmark/{file_name}.qasm")
 
@@ -150,11 +155,13 @@ time1 = time.time()
 x_length, y_length, z_length, volume = calculate_space_time(pos_hist, path_hist, best_state.x_min_floor, best_state.x_max_floor, best_state.y_min_floor, best_state.y_max_floor)
 space = x_length * y_length
 time_step = z_length
+benchmark_wall_time_s = time.perf_counter() - benchmark_wall_start
 print("x_length:", x_length, "y_length:", y_length, "z_length:", z_length)
 print(f"Space-time volume: {volume}")
 print(f"Time: {time_step}")
 print(f"Space: {space}")
 print("Compilation time:", time1 - time0)
+print("Benchmark wall time:", benchmark_wall_time_s)
 
 data = {
     'pos_hist': pos_hist,
@@ -169,6 +176,7 @@ data = {
     'space': space,
     'time': time_step,
     'compilation_time': time1 - time0,
+    'benchmark_wall_time': benchmark_wall_time_s,
 }
 
 dir_path = os.path.join("result", "topols")

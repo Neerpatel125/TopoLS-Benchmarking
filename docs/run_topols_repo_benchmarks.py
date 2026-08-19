@@ -94,6 +94,7 @@ METRIC_PATTERNS = {
     "time": re.compile(r"^Time:\s*([0-9.eE+-]+)", re.MULTILINE),
     "space": re.compile(r"^Space:\s*([0-9.eE+-]+)", re.MULTILINE),
     "compilation_time_s": re.compile(r"Compilation time:\s*([0-9.eE+-]+)"),
+    "wall_time_s": re.compile(r"Benchmark wall time:\s*([0-9.eE+-]+)"),
 }
 
 DIM_PATTERN = re.compile(
@@ -248,7 +249,7 @@ def run_topols(stem: str, case: dict, method_name: str) -> dict:
         text=True,
         capture_output=True,
     )
-    wall_time_s = time.perf_counter() - start
+    process_wall_time_s = time.perf_counter() - start
 
     log_base = RAW_DIR / f"{stem}__{method_name}"
     log_base.with_suffix(".stdout.txt").write_text(completed.stdout, encoding="utf-8")
@@ -263,7 +264,9 @@ def run_topols(stem: str, case: dict, method_name: str) -> dict:
         )
 
     metrics = parse_topols_stdout(completed.stdout)
-    metrics["wall_time_s"] = wall_time_s
+    # `wall_time_s` is parsed from prog.py and stops before pickle/CSV serialization.
+    # Keep full process elapsed time separately as a diagnostic.
+    metrics["process_wall_time_s"] = process_wall_time_s
 
     # prog.py overwrites result/topols/<stem>.pkl on the next method, so keep
     # one method-specific copy for later inspection.
@@ -278,7 +281,7 @@ def run_topols(stem: str, case: dict, method_name: str) -> dict:
         f"space={metrics['space']}, time={metrics['time']}, "
         f"space-time={metrics['volume']}, "
         f"compile={metrics['compilation_time_s']:.3f}s, "
-        f"wall={metrics['wall_time_s']:.3f}s"
+        f"fair-wall={metrics['wall_time_s']:.3f}s, process-wall={metrics['process_wall_time_s']:.3f}s"
     )
 
     return {
@@ -315,6 +318,19 @@ def new_payload(selected_benchmarks: list[str], selected_methods: list[str]) -> 
             "spread": SPREAD,
             "default_seed_init": SEED_INIT,
             "bv_full_opt_seed_init": BV_FULL_OPT_SEED_INIT,
+            "runtime_definition": {
+                "wall_time_s": (
+                    "Fair compiler wall-clock time measured inside prog.py from QASM parsing through "
+                    "creation of the final in-memory compiled geometry/resource metrics; excludes pickle/CSV serialization."
+                ),
+                "process_wall_time_s": (
+                    "Full subprocess elapsed time, including Python startup and result serialization; "
+                    "kept only as an end-to-end diagnostic."
+                ),
+                "compilation_time_s": (
+                    "TopoLS operation() timer (MCTS/layout stage only); useful diagnostically but not the primary cross-compiler runtime metric."
+                ),
+            },
         },
         "benchmarks": [],
     }
