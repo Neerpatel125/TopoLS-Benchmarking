@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Benchmark the QASM circuits shipped with TopoLS.
+
+Place this file in TopoLS/docs/ and run it from the TopoLS repository root:
+
+    uv run python docs/run_topols_repo_benchmarks.py
+
+By default this runs a short smoke-test set (BV, DJ, GHZ) with both
+Part-Opt and Full-Opt. Other useful invocations:
+
+    # All nine benchmark circuits used by docs/exp.py
+    uv run python docs/run_topols_repo_benchmarks.py --preset all
+
+    # A broader set that avoids the three longest paper benchmarks
+    uv run python docs/run_topols_repo_benchmarks.py --preset medium
+
+    # Choose exact circuits
+    uv run python docs/run_topols_repo_benchmarks.py \
+        --benchmarks bv_16 dj_16 ghz_16 qaoa_16
+
+    # Run only one TopoLS method
+    uv run python docs/run_topols_repo_benchmarks.py --methods part_opt
+    uv run python docs/run_topols_repo_benchmarks.py --methods full_opt
+
+Results are saved after every completed method, so an interrupted long run
+keeps all results completed so far.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pickle
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pyzx as zx
+
+
+DOCS_DIR = Path(__file__).resolve().parent
+BENCHMARK_DIR = DOCS_DIR / "benchmark"
+RESULT_DIR = DOCS_DIR / "result" / "repo_experiments"
+RAW_DIR = RESULT_DIR / "raw_topols"
+DEFAULT_JSON = RESULT_DIR / "topols_repo_results.json"
+
+# These are the same nine benchmark names used by TopoLS/docs/exp.py.
+# logical_per_row and b0 reproduce the layout choices in that script.
+CASES = {
+    "bv_16":      {"display_name": "BV",      "logical_per_row": 4, "b0": 0},
+    "dj_16":      {"display_name": "DJ",      "logical_per_row": 4, "b0": 0},
+    "grover_6":   {"display_name": "Grover",  "logical_per_row": 2, "b0": 0},
+    "qft_16":     {"display_name": "QFT",     "logical_per_row": 4, "b0": 1},
+    "qpe_16":     {"display_name": "QPE",     "logical_per_row": 4, "b0": 0},
+    "vqe_16":     {"display_name": "VQE",     "logical_per_row": 4, "b0": 0},
+    "ghz_16":     {"display_name": "GHZ",     "logical_per_row": 4, "b0": 0},
+    "wstate_16":  {"display_name": "W-state", "logical_per_row": 4, "b0": 0},
+    "qaoa_16":    {"display_name": "QAOA",    "logical_per_row": 4, "b0": 0},
+}
+
+PRESETS = {
+    # Good first run: enough categories for grouped-bar plots and relatively
+    # inexpensive according to the TopoLS paper.
+    "quick": ["bv_16", "dj_16", "ghz_16"],
+    # Broader set while avoiding Grover/QFT/QPE, which are among the longest.
+    "medium": ["bv_16", "dj_16", "ghz_16", "vqe_16", "qaoa_16", "wstate_16"],
+    "all": list(CASES.keys()),
+}
+
+METHODS = {
+    # In TopoLS/docs/exp.py, topology-aware partitioning with direction
+    # optimization disabled is the Part-Opt-style configuration.
+    "part_opt": {"label": "Part-Opt", "dir_opt": 0},
+    # Full-Opt enables direction/placement optimization as well.
+    "full_opt": {"label": "Full-Opt", "dir_opt": 1},
+}
+
+# Shared parameters used by the repository's exp.py.
+BLOCK_SIZE_MAX = 20
+ZX_OPT = 1
+NUM_SEEDS = 2
+MCTS_TIME_BOUND_S = 2
+MCTS_ITERATIONS = 1000
+SPREAD = 0
+SEED_INIT = 0
+BV_FULL_OPT_SEED_INIT = 1
+
+METRIC_PATTERNS = {
+    "volume": re.compile(r"Space-time volume:\s*([0-9.eE+-]+)"),
+    "time": re.compile(r"^Time:\s*([0-9.eE+-]+)", re.MULTILINE),
+    "space": re.compile(r"^Space:\s*([0-9.eE+-]+)", re.MULTILINE),
+    "compilation_time_s": re.compile(r"Compilation time:\s*([0-9.eE+-]+)"),
+}
+
+DIM_PATTERN = re.compile(
+    r"x_length:\s*([0-9.eE+-]+)\s+"
+    r"y_length:\s*([0-9.eE+-]+)\s+"
+    r"z_length:\s*([0-9.eE+-]+)"
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run TopoLS Part-Opt vs Full-Opt on the repository benchmarks."
+    )
+    parser.add_argument(
+        "--preset",
+        choices=PRESETS,
+        default="quick",
+        help="Benchmark set to run when --benchmarks is not supplied (default: quick).",
+    )
+    parser.add_argument(
+        "--benchmarks",
+        nargs="+",
+        choices=list(CASES.keys()),
+        help="Explicit benchmark names; overrides --preset.",
+    )
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        choices=list(METHODS.keys()),
+        default=list(METHODS.keys()),
+        help="TopoLS configurations to run (default: part_opt full_opt).",
+    )
+    parser.add_argument(
+        "--results-file",
+        type=Path,
+        default=DEFAULT_JSON,
+        help=f"JSON output path (default: {DEFAULT_JSON}).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse completed benchmark/method results already present in the JSON file.",
+    )
+    return parser.parse_args()
+
+
+def ensure_dirs(results_file: Path) -> None:
+    if not BENCHMARK_DIR.is_dir():
+        raise RuntimeError(
+            f"Benchmark directory not found: {BENCHMARK_DIR}\n"
+            "Place this script in TopoLS/docs/."
+        )
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    results_file.parent.mkdir(parents=True, exist_ok=True)
+
+
+def qasm_metadata(stem: str) -> dict:
+    path = BENCHMARK_DIR / f"{stem}.qasm"
+    if not path.exists():
+        raise FileNotFoundError(f"Missing TopoLS benchmark: {path}")
+
+    circuit = zx.Circuit.load(str(path))
+
+    gates = getattr(circuit, "gates", [])
+    gate_count = len(gates)
+    gate_counts: dict[str, int] = {}
+    for gate in gates:
+        name = getattr(gate, "name", gate.__class__.__name__)
+        name = str(name)
+        gate_counts[name] = gate_counts.get(name, 0) + 1
+
+    # PyZX gate naming can vary by version, so record a conservative T-like count.
+    t_count = sum(
+        count
+        for name, count in gate_counts.items()
+        if name.lower() in {"t", "tdg", "t*", "t†"}
+    )
+
+    depth = None
+    depth_fn = getattr(circuit, "depth", None)
+    if callable(depth_fn):
+        try:
+            depth = int(depth_fn())
+        except Exception:
+            depth = None
+
+    return {
+        "qasm_path": str(path.relative_to(DOCS_DIR)),
+        "num_qubits": int(circuit.qubits),
+        "gate_count": int(gate_count),
+        "depth": depth,
+        "gate_counts": gate_counts,
+        "t_count": int(t_count),
+    }
+
+
+def parse_topols_stdout(stdout: str) -> dict:
+    metrics: dict[str, float] = {}
+
+    for key, pattern in METRIC_PATTERNS.items():
+        match = pattern.search(stdout)
+        if not match:
+            raise RuntimeError(
+                f"Could not parse TopoLS metric '{key}' from output.\n{stdout}"
+            )
+        metrics[key] = float(match.group(1))
+
+    dim_match = DIM_PATTERN.search(stdout)
+    if dim_match:
+        metrics["x_length"] = float(dim_match.group(1))
+        metrics["y_length"] = float(dim_match.group(2))
+        metrics["z_length"] = float(dim_match.group(3))
+
+    return metrics
+
+
+def run_topols(stem: str, case: dict, method_name: str) -> dict:
+    method = METHODS[method_name]
+
+    # Match TopoLS's repository experiment setup: BV Full-Opt uses seed 1.
+    # All other benchmark/method combinations use the default seed 0.
+    seed_init = (
+        BV_FULL_OPT_SEED_INIT
+        if stem == "bv_16" and method_name == "full_opt"
+        else SEED_INIT
+    )
+
+    command = [
+        sys.executable,
+        "prog.py",
+        "-f", stem,
+        "-b", str(BLOCK_SIZE_MAX),
+        "-zx", str(ZX_OPT),
+        "-dir", str(method["dir_opt"]),
+        "-l", str(case["logical_per_row"]),
+        "-r", str(seed_init),
+        "-s", str(NUM_SEEDS),
+        "-t", str(MCTS_TIME_BOUND_S),
+        "-i", str(MCTS_ITERATIONS),
+        "-csv", f"repo_{method_name}",
+        "-sp", str(SPREAD),
+        "-b0", str(case["b0"]),
+    ]
+
+    print(f"\n--- {case['display_name']} | {method['label']} ---")
+    print(" ".join(command))
+
+    start = time.perf_counter()
+    completed = subprocess.run(
+        command,
+        cwd=DOCS_DIR,
+        text=True,
+        capture_output=True,
+    )
+    wall_time_s = time.perf_counter() - start
+
+    log_base = RAW_DIR / f"{stem}__{method_name}"
+    log_base.with_suffix(".stdout.txt").write_text(completed.stdout, encoding="utf-8")
+    log_base.with_suffix(".stderr.txt").write_text(completed.stderr, encoding="utf-8")
+
+    if completed.returncode != 0:
+        print(completed.stdout)
+        print(completed.stderr, file=sys.stderr)
+        raise RuntimeError(
+            f"TopoLS failed for {stem} / {method_name} "
+            f"with exit code {completed.returncode}."
+        )
+
+    metrics = parse_topols_stdout(completed.stdout)
+    metrics["wall_time_s"] = wall_time_s
+
+    # prog.py overwrites result/topols/<stem>.pkl on the next method, so keep
+    # one method-specific copy for later inspection.
+    pkl_source = DOCS_DIR / "result" / "topols" / f"{stem}.pkl"
+    copied_pkl = None
+    if pkl_source.exists():
+        pkl_dest = RAW_DIR / f"{stem}__{method_name}.pkl"
+        shutil.copy2(pkl_source, pkl_dest)
+        copied_pkl = str(pkl_dest.relative_to(DOCS_DIR))
+
+    print(
+        f"space={metrics['space']}, time={metrics['time']}, "
+        f"space-time={metrics['volume']}, "
+        f"compile={metrics['compilation_time_s']:.3f}s, "
+        f"wall={metrics['wall_time_s']:.3f}s"
+    )
+
+    return {
+        "method": method_name,
+        "label": method["label"],
+        "dir_opt": method["dir_opt"],
+        "seed_init": seed_init,
+        "metrics": metrics,
+        "topols_pickle": copied_pkl,
+        "command": command,
+    }
+
+
+def write_payload(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def new_payload(selected_benchmarks: list[str], selected_methods: list[str]) -> dict:
+    return {
+        "schema_version": 2,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "description": (
+            "TopoLS repository QASM benchmarks; Part-Opt vs Full-Opt. "
+            "No MQT Bench synthesis is involved."
+        ),
+        "selected_benchmarks": selected_benchmarks,
+        "selected_methods": selected_methods,
+        "shared_topols_config": {
+            "block_size_max": BLOCK_SIZE_MAX,
+            "zx_opt": ZX_OPT,
+            "num_seeds": NUM_SEEDS,
+            "mcts_time_bound_s": MCTS_TIME_BOUND_S,
+            "mcts_iterations": MCTS_ITERATIONS,
+            "spread": SPREAD,
+            "default_seed_init": SEED_INIT,
+            "bv_full_opt_seed_init": BV_FULL_OPT_SEED_INIT,
+        },
+        "benchmarks": [],
+    }
+
+
+def find_benchmark_entry(payload: dict, stem: str) -> dict | None:
+    for entry in payload.get("benchmarks", []):
+        if entry.get("stem") == stem:
+            return entry
+    return None
+
+
+def completed_method(entry: dict, method_name: str) -> bool:
+    return any(run.get("method") == method_name for run in entry.get("runs", []))
+
+
+def main() -> None:
+    args = parse_args()
+    results_file = args.results_file.resolve()
+    ensure_dirs(results_file)
+
+    selected_benchmarks = args.benchmarks or PRESETS[args.preset]
+    selected_methods = args.methods
+
+    if args.resume and results_file.exists():
+        payload = json.loads(results_file.read_text(encoding="utf-8"))
+        print(f"Resuming from {results_file}")
+    else:
+        payload = new_payload(selected_benchmarks, selected_methods)
+
+    print("\nBenchmarks:", ", ".join(selected_benchmarks))
+    print("Methods:   ", ", ".join(METHODS[m]["label"] for m in selected_methods))
+
+    # Inspect all selected QASM files before launching the expensive compilers.
+    print("\n" + "=" * 76)
+    print("REPOSITORY BENCHMARK SUMMARY")
+    print("=" * 76)
+    for stem in selected_benchmarks:
+        case = CASES[stem]
+        meta = qasm_metadata(stem)
+        depth_text = "?" if meta["depth"] is None else str(meta["depth"])
+        print(
+            f"{case['display_name']:<10} "
+            f"qubits={meta['num_qubits']:<3} "
+            f"gates={meta['gate_count']:<5} "
+            f"depth={depth_text:<5}"
+        )
+    print("=" * 76)
+
+    for stem in selected_benchmarks:
+        case = CASES[stem]
+        entry = find_benchmark_entry(payload, stem)
+
+        if entry is None:
+            entry = {
+                "stem": stem,
+                "display_name": case["display_name"],
+                "logical_per_row": case["logical_per_row"],
+                "b0": case["b0"],
+                **qasm_metadata(stem),
+                "runs": [],
+            }
+            payload["benchmarks"].append(entry)
+            write_payload(results_file, payload)
+
+        for method_name in selected_methods:
+            if args.resume and completed_method(entry, method_name):
+                print(
+                    f"\nSkipping completed {case['display_name']} | "
+                    f"{METHODS[method_name]['label']}"
+                )
+                continue
+
+            run = run_topols(stem, case, method_name)
+            entry["runs"].append(run)
+
+            # Persist after every completed method.
+            write_payload(results_file, payload)
+
+    print(f"\nSaved JSON results to: {results_file}")
+    print("\nCreate plots with:")
+    print(
+        "uv run python docs/plot_topols_results.py "
+        f"--results-file {results_file}"
+    )
+
+
+if __name__ == "__main__":
+    main()
