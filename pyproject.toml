@@ -10,10 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "matplotlib>=3.10.9",
+    "mqt-bench>=2.0.1",
     "numpy>=2.0,<2.5",
     "pandas>=2.3,<3.0",
     "pyvista==0.48.1",
     "pyzx==0.10.3",
+    "qiskit>=2.5.2",
     "sinter==1.15.0",
     "tqdm>=4.68.2,<4.69",
     "tqec>=0.1.0",
