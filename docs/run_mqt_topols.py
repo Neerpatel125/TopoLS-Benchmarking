@@ -40,7 +40,10 @@ from pathlib import Path
 
 from mqt.bench import BenchmarkLevel, get_benchmark
 import pyzx as zx
-from qiskit import qasm2, transpile
+from qiskit import QuantumCircuit, qasm2, transpile
+from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
+from qiskit.transpiler import PassManager
+from qiskit.transpiler.passes import BasisTranslator, UnitarySynthesis
 from qiskit.transpiler.passes.synthesis.plugin import unitary_synthesis_plugin_names
 
 
@@ -77,10 +80,11 @@ MCTS_ITERATIONS = 1000
 SPREAD = 0
 SEED_INIT = 0
 
-# Ross-Selinger synthesizes arbitrary single-qubit unitaries into H/S/T/X.
-# CX is retained for two-qubit operations. We permit inverse Clifford/T gates
-# too because later Qiskit optimization may express equivalent circuits with
-# them.
+# First lower the algorithm to an epsilon-independent continuous basis.
+# Then invoke Qiskit's UnitarySynthesis pass with the official gridsynth
+# plugin on the RZ gates. Any remaining exact Clifford gates are translated
+# to the final Clifford+T basis by Qiskit's BasisTranslator.
+PRE_SYNTHESIS_BASIS = ["rz", "sx", "x", "cx"]
 CLIFFORD_T_BASIS = ["x", "z", "h", "s", "sdg", "t", "tdg", "cx"]
 TOPOLS_COMPATIBLE_GATES = set(CLIFFORD_T_BASIS) | {"barrier"}
 
@@ -115,7 +119,7 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=DEFAULT_EPSILON,
         help=(
-            "Ross-Selinger approximation error for single-qubit synthesis "
+            "Ross-Selinger approximation error for each RZ synthesis "
             f"(default: {DEFAULT_EPSILON:g})."
         ),
     )
@@ -167,10 +171,32 @@ def check_gridsynth_available() -> None:
         raise RuntimeError(
             "Qiskit's Ross-Selinger unitary-synthesis plugin ('gridsynth') "
             "is not available in this environment.\n"
-            f"Installed unitary synthesis plugins: {sorted(names)}\n"
-            "Check the installed Qiskit version/dependencies before running "
-            "the benchmark."
+            f"Installed unitary synthesis plugins: {sorted(names)}"
         )
+
+
+def synthesize_with_gridsynth(qc: QuantumCircuit, epsilon: float) -> QuantumCircuit:
+    """Use Qiskit's UnitarySynthesis pass to Ross-Selinger-synthesize RZ gates."""
+    lowered = transpile(
+        qc,
+        basis_gates=PRE_SYNTHESIS_BASIS,
+        optimization_level=2,
+        seed_transpiler=QISKIT_SEED,
+    )
+
+    synthesis_pm = PassManager(
+        [
+            UnitarySynthesis(
+                basis_gates=CLIFFORD_T_BASIS,
+                method="gridsynth",
+                synth_gates=["rz"],
+                plugin_config={"epsilon": epsilon},
+                fallback_on_default=False,
+            ),
+            BasisTranslator(SessionEquivalenceLibrary, CLIFFORD_T_BASIS),
+        ]
+    )
+    return synthesis_pm.run(lowered)
 
 
 def generate_mqt_qasm(case: dict, epsilon: float) -> dict:
@@ -191,17 +217,10 @@ def generate_mqt_qasm(case: dict, epsilon: float) -> dict:
     # TopoLS compiles the unitary program, not benchmark readout measurements.
     qc = alg.remove_final_measurements(inplace=False)
 
-    # Use Qiskit's Ross-Selinger unitary synthesis plugin. Qiskit invokes this
-    # plugin when unitary_synthesis_method="gridsynth" and passes epsilon via
-    # unitary_synthesis_plugin_config.
-    qc = transpile(
-        qc,
-        basis_gates=CLIFFORD_T_BASIS,
-        optimization_level=2,
-        seed_transpiler=QISKIT_SEED,
-        unitary_synthesis_method="gridsynth",
-        unitary_synthesis_plugin_config={"epsilon": epsilon},
-    )
+    # Avoid the preset Clifford+T transpilation path. First lower to the
+    # continuous RZ/SX/X/CX basis, then explicitly run Qiskit's
+    # UnitarySynthesis pass with method="gridsynth" on the RZ gates.
+    qc = synthesize_with_gridsynth(qc, epsilon)
 
     gate_counts = {str(k): int(v) for k, v in qc.count_ops().items()}
     unexpected = sorted(set(gate_counts) - TOPOLS_COMPATIBLE_GATES)
@@ -410,7 +429,8 @@ def main() -> None:
         "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
-            "MQT Bench algorithm circuits -> Qiskit Ross-Selinger Clifford+T "
+            "MQT Bench algorithm circuits -> RZ/SX/X/CX lowering -> explicit "
+            "Ross-Selinger RZ synthesis -> Clifford+T "
             "synthesis -> TopoLS Part-Opt vs Full-Opt."
         ),
         "generation_config": {
