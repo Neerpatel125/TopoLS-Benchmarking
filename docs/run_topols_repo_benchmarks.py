@@ -1,29 +1,24 @@
 #!/usr/bin/env python3
-"""Benchmark the QASM circuits shipped with TopoLS.
+"""Benchmark TopoLS on the shared LS-Benchmarking QASM circuits.
 
 Place this file in TopoLS/docs/ and run it from the TopoLS repository root:
 
     uv run python docs/run_topols_repo_benchmarks.py
 
-By default this runs a short smoke-test set (BV, DJ, GHZ) with both
-Part-Opt and Full-Opt. Other useful invocations:
-
-    # All nine benchmark circuits used by docs/exp.py
-    uv run python docs/run_topols_repo_benchmarks.py --preset all
-
-    # A broader set that avoids the three longest paper benchmarks
-    uv run python docs/run_topols_repo_benchmarks.py --preset medium
+By default, circuits above 10,000 gates are skipped. Change the cutoff with
+``--max-gates``; use 0 to disable it. Other useful invocations:
 
     # Choose exact circuits
     uv run python docs/run_topols_repo_benchmarks.py \
-        --benchmarks bv_16 dj_16 ghz_16 qaoa_16
+        --benchmarks mqt_bv_150 ftcb_qft_4q
 
     # Run only one TopoLS method
     uv run python docs/run_topols_repo_benchmarks.py --methods part_opt
     uv run python docs/run_topols_repo_benchmarks.py --methods full_opt
 
 Results are saved after every completed method, so an interrupted long run
-keeps all results completed so far.
+keeps all results completed so far. The JSON is written directly to the sibling
+LS-Benchmarking-Results repository by default.
 """
 
 from __future__ import annotations
@@ -43,33 +38,17 @@ import pyzx as zx
 
 
 DOCS_DIR = Path(__file__).resolve().parent
-BENCHMARK_DIR = DOCS_DIR / "benchmark"
+DEFAULT_BENCHMARK_DIR = (
+    DOCS_DIR.parent.parent / "LS-Benchmarking-Results" / "Benchmarks" / "QASM"
+)
 RESULT_DIR = DOCS_DIR / "result" / "repo_experiments"
 RAW_DIR = RESULT_DIR / "raw_topols"
-DEFAULT_JSON = RESULT_DIR / "topols_repo_results.json"
-
-# These are the same nine benchmark names used by TopoLS/docs/exp.py.
-# logical_per_row and b0 reproduce the layout choices in that script.
-CASES = {
-    "bv_16":      {"display_name": "BV",      "logical_per_row": 4, "b0": 0},
-    "dj_16":      {"display_name": "DJ",      "logical_per_row": 4, "b0": 0},
-    "grover_6":   {"display_name": "Grover",  "logical_per_row": 2, "b0": 0},
-    "qft_16":     {"display_name": "QFT",     "logical_per_row": 4, "b0": 1},
-    "qpe_16":     {"display_name": "QPE",     "logical_per_row": 4, "b0": 0},
-    "vqe_16":     {"display_name": "VQE",     "logical_per_row": 4, "b0": 0},
-    "ghz_16":     {"display_name": "GHZ",     "logical_per_row": 4, "b0": 0},
-    "wstate_16":  {"display_name": "W-state", "logical_per_row": 4, "b0": 0},
-    "qaoa_16":    {"display_name": "QAOA",    "logical_per_row": 4, "b0": 0},
-}
-
-PRESETS = {
-    # Good first run: enough categories for grouped-bar plots and relatively
-    # inexpensive according to the TopoLS paper.
-    "quick": ["bv_16", "dj_16", "ghz_16"],
-    # Broader set while avoiding Grover/QFT/QPE, which are among the longest.
-    "medium": ["bv_16", "dj_16", "ghz_16", "vqe_16", "qaoa_16", "wstate_16"],
-    "all": list(CASES.keys()),
-}
+DEFAULT_JSON = (
+    DOCS_DIR.parent.parent
+    / "LS-Benchmarking-Results"
+    / "results"
+    / "topols_repo_results.json"
+)
 
 METHODS = {
     # In TopoLS/docs/exp.py, topology-aware partitioning with direction
@@ -106,19 +85,24 @@ DIM_PATTERN = re.compile(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run TopoLS Part-Opt vs Full-Opt on the repository benchmarks."
-    )
-    parser.add_argument(
-        "--preset",
-        choices=PRESETS,
-        default="quick",
-        help="Benchmark set to run when --benchmarks is not supplied (default: quick).",
+        description="Run TopoLS Part-Opt vs Full-Opt on the shared QASM circuits."
     )
     parser.add_argument(
         "--benchmarks",
         nargs="+",
-        choices=list(CASES.keys()),
-        help="Explicit benchmark names; overrides --preset.",
+        help="QASM stems to consider (default: every QASM in --benchmark-dir).",
+    )
+    parser.add_argument(
+        "--benchmark-dir",
+        type=Path,
+        default=DEFAULT_BENCHMARK_DIR,
+        help=f"Directory containing shared QASM files (default: {DEFAULT_BENCHMARK_DIR}).",
+    )
+    parser.add_argument(
+        "--max-gates",
+        type=int,
+        default=10_000,
+        help="Skip circuits above this gate count (default: 10000; 0 disables).",
     )
     parser.add_argument(
         "--methods",
@@ -141,20 +125,18 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def ensure_dirs(results_file: Path) -> None:
-    if not BENCHMARK_DIR.is_dir():
+def ensure_dirs(benchmark_dir: Path, results_file: Path) -> None:
+    if not benchmark_dir.is_dir():
         raise RuntimeError(
-            f"Benchmark directory not found: {BENCHMARK_DIR}\n"
-            "Place this script in TopoLS/docs/."
+            f"Benchmark directory not found: {benchmark_dir}"
         )
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     results_file.parent.mkdir(parents=True, exist_ok=True)
 
 
-def qasm_metadata(stem: str) -> dict:
-    path = BENCHMARK_DIR / f"{stem}.qasm"
+def qasm_metadata(path: Path) -> dict:
     if not path.exists():
-        raise FileNotFoundError(f"Missing TopoLS benchmark: {path}")
+        raise FileNotFoundError(f"Missing benchmark: {path}")
 
     circuit = zx.Circuit.load(str(path))
 
@@ -182,12 +164,34 @@ def qasm_metadata(stem: str) -> dict:
             depth = None
 
     return {
-        "qasm_path": str(path.relative_to(DOCS_DIR)),
+        "qasm_path": str(path.resolve()),
         "num_qubits": int(circuit.qubits),
         "gate_count": int(gate_count),
         "depth": depth,
         "gate_counts": gate_counts,
         "t_count": int(t_count),
+    }
+
+
+def benchmark_paths(benchmark_dir: Path, requested: list[str] | None) -> list[Path]:
+    if requested:
+        paths = [benchmark_dir / f"{stem}.qasm" for stem in requested]
+        missing = [path for path in paths if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing benchmark: {missing[0]}")
+        return paths
+    paths = sorted(benchmark_dir.glob("*.qasm"))
+    if not paths:
+        raise RuntimeError(f"No QASM files found in {benchmark_dir}")
+    return paths
+
+
+def case_config(stem: str) -> dict:
+    lowered = stem.lower()
+    return {
+        "display_name": stem,
+        "logical_per_row": 2 if "grover" in lowered else 4,
+        "b0": 1 if "qft" in lowered else 0,
     }
 
 
@@ -211,14 +215,14 @@ def parse_topols_stdout(stdout: str) -> dict:
     return metrics
 
 
-def run_topols(stem: str, case: dict, method_name: str) -> dict:
+def run_topols(stem: str, qasm: Path, case: dict, method_name: str) -> dict:
     method = METHODS[method_name]
 
     # Match TopoLS's repository experiment setup: BV Full-Opt uses seed 1.
     # All other benchmark/method combinations use the default seed 0.
     seed_init = (
         BV_FULL_OPT_SEED_INIT
-        if stem == "bv_16" and method_name == "full_opt"
+        if "bv" in stem.lower() and method_name == "full_opt"
         else SEED_INIT
     )
 
@@ -226,6 +230,7 @@ def run_topols(stem: str, case: dict, method_name: str) -> dict:
         sys.executable,
         "prog.py",
         "-f", stem,
+        "--qasm-path", str(qasm),
         "-b", str(BLOCK_SIZE_MAX),
         "-zx", str(ZX_OPT),
         "-dir", str(method["dir_opt"]),
@@ -299,17 +304,23 @@ def write_payload(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def new_payload(selected_benchmarks: list[str], selected_methods: list[str]) -> dict:
+def new_payload(
+    selected_benchmarks: list[str],
+    selected_methods: list[str],
+    benchmark_dir: Path,
+    max_gates: int,
+) -> dict:
     return {
         "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
-            "TopoLS repository QASM benchmarks; Part-Opt vs Full-Opt. "
-            "No MQT Bench synthesis is involved."
+            "TopoLS Part-Opt vs Full-Opt on the shared LS-Benchmarking circuits."
         ),
         "selected_benchmarks": selected_benchmarks,
         "selected_methods": selected_methods,
+        "benchmark_source_dir": str(benchmark_dir),
         "shared_topols_config": {
+            "max_gates": max_gates,
             "block_size_max": BLOCK_SIZE_MAX,
             "zx_opt": ZX_OPT,
             "num_seeds": NUM_SEEDS,
@@ -349,39 +360,65 @@ def completed_method(entry: dict, method_name: str) -> bool:
 
 def main() -> None:
     args = parse_args()
-    results_file = args.results_file.resolve()
-    ensure_dirs(results_file)
-
-    selected_benchmarks = args.benchmarks or PRESETS[args.preset]
+    benchmark_dir = args.benchmark_dir.expanduser().resolve()
+    results_file = args.results_file.expanduser().resolve()
     selected_methods = args.methods
 
-    if args.resume and results_file.exists():
-        payload = json.loads(results_file.read_text(encoding="utf-8"))
-        print(f"Resuming from {results_file}")
-    else:
-        payload = new_payload(selected_benchmarks, selected_methods)
+    if args.max_gates < 0:
+        raise ValueError("--max-gates must be >= 0")
+    if not benchmark_dir.is_dir():
+        raise FileNotFoundError(f"Benchmark directory not found: {benchmark_dir}")
 
-    print("\nBenchmarks:", ", ".join(selected_benchmarks))
-    print("Methods:   ", ", ".join(METHODS[m]["label"] for m in selected_methods))
-
-    # Inspect all selected QASM files before launching the expensive compilers.
+    metadata: dict[str, dict] = {}
+    cases: dict[str, dict] = {}
+    paths = benchmark_paths(benchmark_dir, args.benchmarks)
+    print("\nSource:    ", benchmark_dir)
+    print("Max gates: ", args.max_gates or "disabled")
     print("\n" + "=" * 76)
-    print("REPOSITORY BENCHMARK SUMMARY")
+    print("INPUT CIRCUIT SUMMARY")
     print("=" * 76)
-    for stem in selected_benchmarks:
-        case = CASES[stem]
-        meta = qasm_metadata(stem)
+    for qasm in paths:
+        stem = qasm.stem
+        meta = qasm_metadata(qasm)
+        if args.max_gates and meta["gate_count"] > args.max_gates:
+            print(
+                f"SKIP {stem:<36} gates={meta['gate_count']:<7} "
+                f"(limit {args.max_gates})"
+            )
+            continue
+        metadata[stem] = meta
+        cases[stem] = case_config(stem)
         depth_text = "?" if meta["depth"] is None else str(meta["depth"])
         print(
-            f"{case['display_name']:<10} "
+            f"RUN  {stem:<36} "
             f"qubits={meta['num_qubits']:<3} "
             f"gates={meta['gate_count']:<5} "
             f"depth={depth_text:<5}"
         )
     print("=" * 76)
 
+    selected_benchmarks = list(metadata)
+    if not selected_benchmarks:
+        print("\nNo circuits are within the gate limit; nothing to run.")
+        return
+
+    ensure_dirs(benchmark_dir, results_file)
+    if args.resume and results_file.exists():
+        payload = json.loads(results_file.read_text(encoding="utf-8"))
+        print(f"Resuming from {results_file}")
+    else:
+        payload = new_payload(
+            selected_benchmarks,
+            selected_methods,
+            benchmark_dir,
+            args.max_gates,
+        )
+
+    print("\nBenchmarks:", ", ".join(selected_benchmarks))
+    print("Methods:   ", ", ".join(METHODS[m]["label"] for m in selected_methods))
+
     for stem in selected_benchmarks:
-        case = CASES[stem]
+        case = cases[stem]
         entry = find_benchmark_entry(payload, stem)
 
         if entry is None:
@@ -390,7 +427,7 @@ def main() -> None:
                 "display_name": case["display_name"],
                 "logical_per_row": case["logical_per_row"],
                 "b0": case["b0"],
-                **qasm_metadata(stem),
+                **metadata[stem],
                 "runs": [],
             }
             payload["benchmarks"].append(entry)
@@ -404,7 +441,12 @@ def main() -> None:
                 )
                 continue
 
-            run = run_topols(stem, case, method_name)
+            run = run_topols(
+                stem,
+                benchmark_dir / f"{stem}.qasm",
+                case,
+                method_name,
+            )
             entry["runs"].append(run)
 
             # Persist after every completed method.

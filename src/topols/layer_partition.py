@@ -707,9 +707,11 @@ def node_type_convert(graph, node):
             if len(graph.neighbors(node)) == 2:
                 return 2
             return 0
-        elif phase == 1/2:
+        # Adjoint S/T gates use the same geometry and resource class as their
+        # non-adjoint forms; only the logical rotation direction differs.
+        elif phase in (1/2, 3/2):
             return 4
-        elif phase == 1/4:
+        elif phase in (1/4, 7/4):
             return 5
     elif vtype == zx.VertexType.X:
         return 1

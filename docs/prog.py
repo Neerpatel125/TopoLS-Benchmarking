@@ -11,6 +11,8 @@ import os
 parser = argparse.ArgumentParser(description='Process quantum circuit')
 parser.add_argument('--file_name', '-f', default='quantum_circuit', 
                     help='Circuit file name (without .qasm extension)')
+parser.add_argument('--qasm_path', '--qasm-path', default=None,
+                    help='Optional QASM path; defaults to benchmark/<file_name>.qasm')
 parser.add_argument('--block_size_max', '-b', type=int, default=10,
                     help='Maximum block size for circuit slicing')
 parser.add_argument('--zx_opt', '-zx', type=int, default=1,
@@ -36,6 +38,7 @@ parser.add_argument('--initial_block', '-b0', type=int, default=0,
 args = parser.parse_args()
 
 file_name = args.file_name
+qasm_path = args.qasm_path or f"benchmark/{file_name}.qasm"
 spread_num = args.spread_num
 initial_block = args.initial_block
 block_size_max = args.block_size_max
@@ -61,7 +64,18 @@ print(f"Executing {file_name} benchmark.")
 benchmark_wall_start = time.perf_counter()
 
 # Load a quantum circuit from a QASM benchmark file
-circuit = zx.Circuit.load(f"benchmark/{file_name}.qasm")
+circuit = zx.Circuit.load(qasm_path)
+
+# Pauli X/Z operations are tracked as free frame updates in this resource
+# model, matching the myTopoLS benchmark convention.
+free_pauli_gate_names = {"NOT", "Z"}
+free_pauli_gate_count = sum(
+    gate.name in free_pauli_gate_names for gate in circuit.gates
+)
+circuit.gates = [
+    gate for gate in circuit.gates if gate.name not in free_pauli_gate_names
+]
+print(f"Free Pauli gates ignored: {free_pauli_gate_count}")
 
 # Number of qubits in the circuit
 q_num = circuit.qubits
@@ -177,6 +191,7 @@ data = {
     'time': time_step,
     'compilation_time': time1 - time0,
     'benchmark_wall_time': benchmark_wall_time_s,
+    'free_pauli_gate_count': free_pauli_gate_count,
 }
 
 dir_path = os.path.join("result", "topols")
