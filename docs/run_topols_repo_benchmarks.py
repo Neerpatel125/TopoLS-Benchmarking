@@ -5,7 +5,7 @@ Place this file in TopoLS/docs/ and run it from the TopoLS repository root:
 
     uv run python docs/run_topols_repo_benchmarks.py
 
-By default, circuits above 10,000 gates are skipped. Change the cutoff with
+By default, circuits above 25,000 gates are skipped. Change the cutoff with
 ``--max-gates``; use 0 to disable it. Other useful invocations:
 
 Each benchmark/method subprocess has a two-hour wall-time limit by default.
@@ -106,8 +106,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-gates",
         type=int,
-        default=10_000,
-        help="Skip circuits above this gate count (default: 10000; 0 disables).",
+        default=25_000,
+        help="Skip circuits above this gate count (default: 25000; 0 disables).",
     )
     parser.add_argument(
         "--methods",
