@@ -8,6 +8,10 @@ Place this file in TopoLS/docs/ and run it from the TopoLS repository root:
 By default, circuits above 10,000 gates are skipped. Change the cutoff with
 ``--max-gates``; use 0 to disable it. Other useful invocations:
 
+Each benchmark/method subprocess has a two-hour wall-time limit by default.
+Timed-out runs are recorded and the runner continues with the next run. They
+are skipped by ``--resume`` and rerun only when starting a fresh run.
+
     # Choose exact circuits
     uv run python docs/run_topols_repo_benchmarks.py \
         --benchmarks mqt_bv_150 ftcb_qft_4q
@@ -67,6 +71,7 @@ MCTS_ITERATIONS = 1000
 SPREAD = 0
 SEED_INIT = 0
 BV_FULL_OPT_SEED_INIT = 1
+DEFAULT_TIMEOUT_S = 7200.0
 
 METRIC_PATTERNS = {
     "volume": re.compile(r"Space-time volume:\s*([0-9.eE+-]+)"),
@@ -112,6 +117,12 @@ def parse_args() -> argparse.Namespace:
         help="TopoLS configurations to run (default: part_opt full_opt).",
     )
     parser.add_argument(
+        "--timeout-s",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help="Maximum wall time for each benchmark/method subprocess (default: 7200 seconds / 2 hours).",
+    )
+    parser.add_argument(
         "--results-file",
         type=Path,
         default=DEFAULT_JSON,
@@ -120,7 +131,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Reuse completed benchmark/method results already present in the JSON file.",
+        help="Skip completed or timed-out benchmark/method results already present in the JSON file.",
     )
     return parser.parse_args()
 
@@ -215,7 +226,21 @@ def parse_topols_stdout(stdout: str) -> dict:
     return metrics
 
 
-def run_topols(stem: str, qasm: Path, case: dict, method_name: str) -> dict:
+def _timeout_output(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def run_topols(
+    stem: str,
+    qasm: Path,
+    case: dict,
+    method_name: str,
+    timeout_s: float,
+) -> dict:
     method = METHODS[method_name]
 
     # Match TopoLS's repository experiment setup: BV Full-Opt uses seed 1.
@@ -248,12 +273,26 @@ def run_topols(stem: str, qasm: Path, case: dict, method_name: str) -> dict:
     print(" ".join(command))
 
     start = time.perf_counter()
-    completed = subprocess.run(
-        command,
-        cwd=DOCS_DIR,
-        text=True,
-        capture_output=True,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=DOCS_DIR,
+            text=True,
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log_base = RAW_DIR / f"{stem}__{method_name}"
+        log_base.with_suffix(".stdout.txt").write_text(
+            _timeout_output(exc.stdout), encoding="utf-8"
+        )
+        log_base.with_suffix(".stderr.txt").write_text(
+            _timeout_output(exc.stderr), encoding="utf-8"
+        )
+        raise TimeoutError(
+            f"TopoLS timed out after {timeout_s:.0f}s for {stem} / {method_name}; "
+            f"partial logs are under {log_base}."
+        ) from exc
     process_wall_time_s = time.perf_counter() - start
 
     log_base = RAW_DIR / f"{stem}__{method_name}"
@@ -292,6 +331,7 @@ def run_topols(stem: str, qasm: Path, case: dict, method_name: str) -> dict:
     return {
         "method": method_name,
         "label": method["label"],
+        "status": "ok",
         "dir_opt": method["dir_opt"],
         "seed_init": seed_init,
         "metrics": metrics,
@@ -309,6 +349,7 @@ def new_payload(
     selected_methods: list[str],
     benchmark_dir: Path,
     max_gates: int,
+    timeout_s: float,
 ) -> dict:
     return {
         "schema_version": 2,
@@ -321,6 +362,7 @@ def new_payload(
         "benchmark_source_dir": str(benchmark_dir),
         "shared_topols_config": {
             "max_gates": max_gates,
+            "timeout_s_per_benchmark_method": timeout_s,
             "block_size_max": BLOCK_SIZE_MAX,
             "zx_opt": ZX_OPT,
             "num_seeds": NUM_SEEDS,
@@ -355,7 +397,22 @@ def find_benchmark_entry(payload: dict, stem: str) -> dict | None:
 
 
 def completed_method(entry: dict, method_name: str) -> bool:
-    return any(run.get("method") == method_name for run in entry.get("runs", []))
+    return any(
+        run.get("method") == method_name
+        and run.get("status", "ok") in {"ok", "timeout"}
+        for run in entry.get("runs", [])
+    )
+
+
+def timeout_run(method_name: str, timeout_s: float, error: Exception) -> dict:
+    method = METHODS[method_name]
+    return {
+        "method": method_name,
+        "label": method["label"],
+        "status": "timeout",
+        "timeout_s": timeout_s,
+        "error": str(error),
+    }
 
 
 def main() -> None:
@@ -366,6 +423,8 @@ def main() -> None:
 
     if args.max_gates < 0:
         raise ValueError("--max-gates must be >= 0")
+    if args.timeout_s <= 0:
+        raise ValueError("--timeout-s must be positive")
     if not benchmark_dir.is_dir():
         raise FileNotFoundError(f"Benchmark directory not found: {benchmark_dir}")
 
@@ -412,10 +471,12 @@ def main() -> None:
             selected_methods,
             benchmark_dir,
             args.max_gates,
+            args.timeout_s,
         )
 
     print("\nBenchmarks:", ", ".join(selected_benchmarks))
     print("Methods:   ", ", ".join(METHODS[m]["label"] for m in selected_methods))
+    print("Timeout:   ", f"{args.timeout_s:.0f}s per benchmark/method")
 
     for stem in selected_benchmarks:
         case = cases[stem]
@@ -436,17 +497,30 @@ def main() -> None:
         for method_name in selected_methods:
             if args.resume and completed_method(entry, method_name):
                 print(
-                    f"\nSkipping completed {case['display_name']} | "
+                    f"\nSkipping completed/timed-out {case['display_name']} | "
                     f"{METHODS[method_name]['label']}"
                 )
                 continue
 
-            run = run_topols(
-                stem,
-                benchmark_dir / f"{stem}.qasm",
-                case,
-                method_name,
-            )
+            try:
+                run = run_topols(
+                    stem,
+                    benchmark_dir / f"{stem}.qasm",
+                    case,
+                    method_name,
+                    args.timeout_s,
+                )
+            except TimeoutError as exc:
+                print(f"TIMEOUT: {exc}")
+                print("Continuing to the next benchmark/method.")
+                run = timeout_run(method_name, args.timeout_s, exc)
+
+            # Keep at most one record for each benchmark/method combination.
+            entry["runs"] = [
+                previous
+                for previous in entry.get("runs", [])
+                if previous.get("method") != method_name
+            ]
             entry["runs"].append(run)
 
             # Persist after every completed method.

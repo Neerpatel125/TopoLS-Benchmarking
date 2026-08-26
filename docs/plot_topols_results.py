@@ -44,12 +44,23 @@ def make_grouped_bar(payload: dict, metric: str, ylabel: str, filename: str, out
 
     labels = [b["display_name"] for b in benchmarks]
 
-    # Preserve method order from the first benchmark.
-    method_order = [run["method"] for run in benchmarks[0]["runs"]]
-    method_labels = {
-        run["method"]: run["label"]
-        for run in benchmarks[0]["runs"]
-    }
+    successful_runs = [
+        run
+        for benchmark in benchmarks
+        for run in benchmark.get("runs", [])
+        if run.get("status", "ok") == "ok"
+    ]
+    if not successful_runs:
+        return
+
+    # Preserve the configured method order while omitting methods with no
+    # completed result. Timeout records intentionally have no metrics.
+    configured_methods = payload.get("selected_methods") or list(
+        dict.fromkeys(run["method"] for run in successful_runs)
+    )
+    successful_methods = {run["method"] for run in successful_runs}
+    method_order = [method for method in configured_methods if method in successful_methods]
+    method_labels = {run["method"]: run["label"] for run in successful_runs}
 
     x = np.arange(len(labels), dtype=float)
     n_methods = len(method_order)
@@ -60,13 +71,12 @@ def make_grouped_bar(payload: dict, metric: str, ylabel: str, filename: str, out
     for idx, method in enumerate(method_order):
         values = []
         for benchmark in benchmarks:
-            matches = [r for r in benchmark["runs"] if r["method"] == method]
-            if len(matches) != 1:
-                raise RuntimeError(
-                    f"Expected exactly one run for method={method} in "
-                    f"benchmark={benchmark['display_name']}"
-                )
-            values.append(matches[0]["metrics"][metric])
+            matches = [
+                run
+                for run in benchmark.get("runs", [])
+                if run.get("method") == method and run.get("status", "ok") == "ok"
+            ]
+            values.append(matches[0]["metrics"][metric] if len(matches) == 1 else np.nan)
 
         offset = (idx - (n_methods - 1) / 2.0) * width
         ax.bar(x + offset, values, width=width, label=method_labels[method])
