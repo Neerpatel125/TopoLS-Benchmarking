@@ -54,7 +54,7 @@ def make_grouped_bar(payload: dict, metric: str, ylabel: str, filename: str, out
         return
 
     # Preserve the configured method order while omitting methods with no
-    # completed result. Timeout records intentionally have no metrics.
+    # completed result. Timeout and failure records intentionally have no metrics.
     configured_methods = payload.get("selected_methods") or list(
         dict.fromkeys(run["method"] for run in successful_runs)
     )
@@ -76,7 +76,11 @@ def make_grouped_bar(payload: dict, metric: str, ylabel: str, filename: str, out
                 for run in benchmark.get("runs", [])
                 if run.get("method") == method and run.get("status", "ok") == "ok"
             ]
-            values.append(matches[0]["metrics"][metric] if len(matches) == 1 else np.nan)
+            values.append(
+                matches[0].get("metrics", {}).get(metric, np.nan)
+                if len(matches) == 1
+                else np.nan
+            )
 
         offset = (idx - (n_methods - 1) / 2.0) * width
         ax.bar(x + offset, values, width=width, label=method_labels[method])

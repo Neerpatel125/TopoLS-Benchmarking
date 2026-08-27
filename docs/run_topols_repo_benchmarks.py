@@ -9,8 +9,9 @@ By default, circuits above 25,000 gates are skipped. Change the cutoff with
 ``--max-gates``; use 0 to disable it. Other useful invocations:
 
 Each benchmark/method subprocess has a two-hour wall-time limit by default.
-Timed-out runs are recorded and the runner continues with the next run. They
-are skipped by ``--resume`` and rerun only when starting a fresh run.
+Timed-out and failed runs are recorded and the runner continues with the next
+run. ``--resume`` skips successful and timed-out runs but retries failures, so
+failed cases can be rerun after applying a hotfix.
 
     # Choose exact circuits
     uv run python docs/run_topols_repo_benchmarks.py \
@@ -20,8 +21,8 @@ are skipped by ``--resume`` and rerun only when starting a fresh run.
     uv run python docs/run_topols_repo_benchmarks.py --methods part_opt
     uv run python docs/run_topols_repo_benchmarks.py --methods full_opt
 
-Results are saved after every completed method, so an interrupted long run
-keeps all results completed so far. The JSON is written directly to the sibling
+Results are saved after every terminal method result, so an interrupted long
+run keeps all results recorded so far. The JSON is written directly to the sibling
 LS-Benchmarking-Results repository by default.
 """
 
@@ -131,7 +132,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip completed or timed-out benchmark/method results already present in the JSON file.",
+        help="Skip successful or timed-out benchmark/method results and retry failed ones already present in the JSON file.",
     )
     return parser.parse_args()
 
@@ -352,7 +353,7 @@ def new_payload(
     timeout_s: float,
 ) -> dict:
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
             "TopoLS Part-Opt vs Full-Opt on the shared LS-Benchmarking circuits."
@@ -404,15 +405,30 @@ def completed_method(entry: dict, method_name: str) -> bool:
     )
 
 
-def timeout_run(method_name: str, timeout_s: float, error: Exception) -> dict:
+def unsuccessful_run(
+    stem: str,
+    method_name: str,
+    status: str,
+    error: Exception,
+    *,
+    timeout_s: float | None = None,
+) -> dict:
     method = METHODS[method_name]
-    return {
+    log_base = RAW_DIR / f"{stem}__{method_name}"
+    run = {
         "method": method_name,
         "label": method["label"],
-        "status": "timeout",
-        "timeout_s": timeout_s,
+        "status": status,
+        "error_type": type(error).__name__,
         "error": str(error),
+        "artifacts": {
+            "stdout_log": str(log_base.with_suffix(".stdout.txt").resolve()),
+            "stderr_log": str(log_base.with_suffix(".stderr.txt").resolve()),
+        },
     }
+    if timeout_s is not None:
+        run["timeout_s"] = timeout_s
+    return run
 
 
 def main() -> None:
@@ -497,7 +513,7 @@ def main() -> None:
         for method_name in selected_methods:
             if args.resume and completed_method(entry, method_name):
                 print(
-                    f"\nSkipping completed/timed-out {case['display_name']} | "
+                    f"\nSkipping successful/timed-out result {case['display_name']} | "
                     f"{METHODS[method_name]['label']}"
                 )
                 continue
@@ -513,7 +529,21 @@ def main() -> None:
             except TimeoutError as exc:
                 print(f"TIMEOUT: {exc}")
                 print("Continuing to the next benchmark/method.")
-                run = timeout_run(method_name, args.timeout_s, exc)
+                run = unsuccessful_run(
+                    stem,
+                    method_name,
+                    "timeout",
+                    exc,
+                    timeout_s=args.timeout_s,
+                )
+            except Exception as exc:
+                print(
+                    f"FAILED: {case['display_name']} | "
+                    f"{METHODS[method_name]['label']}: {exc}",
+                    file=sys.stderr,
+                )
+                print("Continuing to the next benchmark/method.")
+                run = unsuccessful_run(stem, method_name, "failed", exc)
 
             # Keep at most one record for each benchmark/method combination.
             entry["runs"] = [
@@ -523,7 +553,7 @@ def main() -> None:
             ]
             entry["runs"].append(run)
 
-            # Persist after every completed method.
+            # Persist after every terminal method result.
             write_payload(results_file, payload)
 
     print(f"\nSaved JSON results to: {results_file}")
