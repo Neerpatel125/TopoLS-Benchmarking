@@ -66,17 +66,6 @@ benchmark_wall_start = time.perf_counter()
 # Load a quantum circuit from a QASM benchmark file
 circuit = zx.Circuit.load(qasm_path)
 
-# Pauli X/Z operations are tracked as free frame updates in this resource
-# model, matching the myTopoLS benchmark convention.
-free_pauli_gate_names = {"NOT", "Z"}
-free_pauli_gate_count = sum(
-    gate.name in free_pauli_gate_names for gate in circuit.gates
-)
-circuit.gates = [
-    gate for gate in circuit.gates if gate.name not in free_pauli_gate_names
-]
-print(f"Free Pauli gates ignored: {free_pauli_gate_count}")
-
 # Number of qubits in the circuit
 q_num = circuit.qubits
 
@@ -191,7 +180,6 @@ data = {
     'time': time_step,
     'compilation_time': time1 - time0,
     'benchmark_wall_time': benchmark_wall_time_s,
-    'free_pauli_gate_count': free_pauli_gate_count,
 }
 
 dir_path = os.path.join("result", "topols")
