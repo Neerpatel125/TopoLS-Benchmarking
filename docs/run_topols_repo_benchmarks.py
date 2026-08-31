@@ -64,15 +64,17 @@ METHODS = {
     "full_opt": {"label": "Full-Opt", "dir_opt": 1},
 }
 
-# Shared parameters used by the repository's exp.py.
+# TopoLS paper settings adapted to the shared benchmark suite.
 BLOCK_SIZE_MAX = 20
 ZX_OPT = 1
 NUM_SEEDS = 2
 MCTS_TIME_BOUND_S = 2
 MCTS_ITERATIONS = 1000
 SPREAD = 0
+# Use the TopoLS CLI defaults uniformly instead of circuit-specific overrides.
+LOGICAL_PER_ROW = 4
+INITIAL_BLOCK = 0
 SEED_INIT = 0
-BV_FULL_OPT_SEED_INIT = 1
 DEFAULT_TIMEOUT_S = 7200.0
 
 METRIC_PATTERNS = {
@@ -202,15 +204,6 @@ def benchmark_paths(benchmark_dir: Path, requested: list[str] | None) -> list[Pa
     return paths
 
 
-def case_config(stem: str) -> dict:
-    lowered = stem.lower()
-    return {
-        "display_name": stem,
-        "logical_per_row": 2 if "grover" in lowered else 4,
-        "b0": 1 if "qft" in lowered else 0,
-    }
-
-
 def parse_topols_stdout(stdout: str) -> dict:
     metrics: dict[str, float] = {}
 
@@ -242,19 +235,10 @@ def _timeout_output(value: str | bytes | None) -> str:
 def run_topols(
     stem: str,
     qasm: Path,
-    case: dict,
     method_name: str,
     timeout_s: float,
 ) -> dict:
     method = METHODS[method_name]
-
-    # Match TopoLS's repository experiment setup: BV Full-Opt uses seed 1.
-    # All other benchmark/method combinations use the default seed 0.
-    seed_init = (
-        BV_FULL_OPT_SEED_INIT
-        if "bv" in stem.lower() and method_name == "full_opt"
-        else SEED_INIT
-    )
 
     command = [
         sys.executable,
@@ -264,17 +248,17 @@ def run_topols(
         "-b", str(BLOCK_SIZE_MAX),
         "-zx", str(ZX_OPT),
         "-dir", str(method["dir_opt"]),
-        "-l", str(case["logical_per_row"]),
-        "-r", str(seed_init),
+        "-l", str(LOGICAL_PER_ROW),
+        "-r", str(SEED_INIT),
         "-s", str(NUM_SEEDS),
         "-t", str(MCTS_TIME_BOUND_S),
         "-i", str(MCTS_ITERATIONS),
         "-csv", f"repo_{method_name}",
         "-sp", str(SPREAD),
-        "-b0", str(case["b0"]),
+        "-b0", str(INITIAL_BLOCK),
     ]
 
-    print(f"\n--- {case['display_name']} | {method['label']} ---")
+    print(f"\n--- {stem} | {method['label']} ---")
     print(" ".join(command))
 
     start = time.perf_counter()
@@ -338,7 +322,7 @@ def run_topols(
         "label": method["label"],
         "status": "ok",
         "dir_opt": method["dir_opt"],
-        "seed_init": seed_init,
+        "seed_init": SEED_INIT,
         "metrics": metrics,
         "topols_pickle": copied_pkl,
         "command": command,
@@ -375,7 +359,6 @@ def new_payload(
             "mcts_iterations": MCTS_ITERATIONS,
             "spread": SPREAD,
             "default_seed_init": SEED_INIT,
-            "bv_full_opt_seed_init": BV_FULL_OPT_SEED_INIT,
             "runtime_definition": {
                 "wall_time_s": (
                     "Fair compiler wall-clock time measured inside prog.py from QASM parsing through "
@@ -458,7 +441,6 @@ def main() -> None:
         raise FileNotFoundError(f"Benchmark directory not found: {benchmark_dir}")
 
     metadata: dict[str, dict] = {}
-    cases: dict[str, dict] = {}
     paths = benchmark_paths(benchmark_dir, args.benchmarks)
     print("\nSource:    ", benchmark_dir)
     print("Max gates: ", args.max_gates or "disabled")
@@ -475,7 +457,6 @@ def main() -> None:
             )
             continue
         metadata[stem] = meta
-        cases[stem] = case_config(stem)
         depth_text = "?" if meta["depth"] is None else str(meta["depth"])
         print(
             f"RUN  {stem:<36} "
@@ -527,18 +508,20 @@ def main() -> None:
 
     print("\nBenchmarks:", ", ".join(selected_benchmarks))
     print("Methods:   ", ", ".join(METHODS[m]["label"] for m in selected_methods))
+    print("Seeds:     ", f"{SEED_INIT}, {SEED_INIT + 1}")
+    print("Qubits/row:", LOGICAL_PER_ROW)
+    print("b0:        ", INITIAL_BLOCK)
     print("Timeout:   ", f"{args.timeout_s:.0f}s per benchmark/method")
 
     for stem in selected_benchmarks:
-        case = cases[stem]
         entry = find_benchmark_entry(payload, stem)
 
         if entry is None:
             entry = {
                 "stem": stem,
-                "display_name": case["display_name"],
-                "logical_per_row": case["logical_per_row"],
-                "b0": case["b0"],
+                "display_name": stem,
+                "logical_per_row": LOGICAL_PER_ROW,
+                "b0": INITIAL_BLOCK,
                 **metadata[stem],
                 "runs": [],
             }
@@ -553,7 +536,7 @@ def main() -> None:
             ):
                 print(
                     "\nSkipping successful/unchanged-timeout/RuntimeError result "
-                    f"{case['display_name']} | "
+                    f"{stem} | "
                     f"{METHODS[method_name]['label']}"
                 )
                 continue
@@ -562,7 +545,6 @@ def main() -> None:
                 run = run_topols(
                     stem,
                     benchmark_dir / f"{stem}.qasm",
-                    case,
                     method_name,
                     args.timeout_s,
                 )
@@ -578,7 +560,7 @@ def main() -> None:
                 )
             except Exception as exc:
                 print(
-                    f"FAILED: {case['display_name']} | "
+                    f"FAILED: {stem} | "
                     f"{METHODS[method_name]['label']}: {exc}",
                     file=sys.stderr,
                 )
