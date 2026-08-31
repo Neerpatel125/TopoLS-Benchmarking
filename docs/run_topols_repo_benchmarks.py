@@ -10,8 +10,9 @@ By default, circuits above 25,000 gates are skipped. Change the cutoff with
 
 Each benchmark/method subprocess has a two-hour wall-time limit by default.
 Timed-out and failed runs are recorded and the runner continues with the next
-run. ``--resume`` skips successful and timed-out runs but retries failures, so
-failed cases can be rerun after applying a hotfix.
+run. ``--resume`` skips successful and RuntimeError runs. It also skips
+timed-out runs unless ``--timeout-s`` changed, in which case those runs are
+retried. Changing ``--max-gates`` only changes circuit eligibility.
 
     # Choose exact circuits
     uv run python docs/run_topols_repo_benchmarks.py \
@@ -132,7 +133,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip successful or timed-out benchmark/method results and retry failed ones already present in the JSON file.",
+        help=(
+            "Skip successful and RuntimeError benchmark/method results. Timed-out "
+            "results are skipped unless --timeout-s changed, in which case they are retried."
+        ),
     )
     return parser.parse_args()
 
@@ -397,11 +401,20 @@ def find_benchmark_entry(payload: dict, stem: str) -> dict | None:
     return None
 
 
-def completed_method(entry: dict, method_name: str) -> bool:
-    return any(
-        run.get("method") == method_name
-        and run.get("status", "ok") in {"ok", "timeout"}
-        for run in entry.get("runs", [])
+def completed_method(
+    entry: dict, method_name: str, *, timeout_s_changed: bool = False
+) -> bool:
+    runs = [
+        run for run in entry.get("runs", []) if run.get("method") == method_name
+    ]
+    if any(run.get("status") == "ok" for run in runs):
+        return True
+    if any(run.get("error_type") == "RuntimeError" for run in runs):
+        return True
+    return not timeout_s_changed and any(
+        run.get("status") == "timeout"
+        or run.get("error_type") == "TimeoutError"
+        for run in runs
     )
 
 
@@ -478,9 +491,31 @@ def main() -> None:
         return
 
     ensure_dirs(benchmark_dir, results_file)
+    timeout_s_changed = False
     if args.resume and results_file.exists():
         payload = json.loads(results_file.read_text(encoding="utf-8"))
+        config = payload.setdefault("shared_topols_config", {})
+        configured_timeout_s = config.get("timeout_s_per_benchmark_method")
+        timeout_s_changed = configured_timeout_s != args.timeout_s
+        payload["selected_benchmarks"] = list(
+            dict.fromkeys(
+                payload.get("selected_benchmarks", []) + selected_benchmarks
+            )
+        )
+        payload["selected_methods"] = list(
+            dict.fromkeys(payload.get("selected_methods", []) + selected_methods)
+        )
+        write_payload(results_file, payload)
         print(f"Resuming from {results_file}")
+        if timeout_s_changed:
+            configured_label = (
+                "unknown" if configured_timeout_s is None else f"{configured_timeout_s:g}s"
+            )
+            print(
+                "Timeout changed: "
+                f"{configured_label} -> {args.timeout_s:g}s; "
+                "timed-out results will be retried."
+            )
     else:
         payload = new_payload(
             selected_benchmarks,
@@ -511,9 +546,14 @@ def main() -> None:
             write_payload(results_file, payload)
 
         for method_name in selected_methods:
-            if args.resume and completed_method(entry, method_name):
+            if args.resume and completed_method(
+                entry,
+                method_name,
+                timeout_s_changed=timeout_s_changed,
+            ):
                 print(
-                    f"\nSkipping successful/timed-out result {case['display_name']} | "
+                    "\nSkipping successful/unchanged-timeout/RuntimeError result "
+                    f"{case['display_name']} | "
                     f"{METHODS[method_name]['label']}"
                 )
                 continue
@@ -556,6 +596,12 @@ def main() -> None:
             # Persist after every terminal method result.
             write_payload(results_file, payload)
 
+    # Commit the new timeout only after the pass completes. If this process is
+    # interrupted, the next resume still retries timeouts it did not reach.
+    config = payload.setdefault("shared_topols_config", {})
+    config["max_gates"] = args.max_gates
+    config["timeout_s_per_benchmark_method"] = args.timeout_s
+    write_payload(results_file, payload)
     print(f"\nSaved JSON results to: {results_file}")
     print("\nCreate plots with:")
     print(
